@@ -1,4 +1,4 @@
-import json, os, threading, time, logging
+import json, os, threading, time, logging, secrets
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional
@@ -102,35 +102,13 @@ def load_digits(limit=5000):
         return cur.fetchall()
 
 def build_prediction(target_issue=None):
-    rows = load_digits(5000)
-    if len(rows) < 20:
-        raise HTTPException(503, f"Need at least 20 saved results; currently {len(rows)}")
-    # API is newest-first. Use frequency, recent form and last-digit transition counts.
-    digits = [int(r[1]) for r in rows]
-    sides = ["BIG" if d >= 5 else "SMALL" for d in digits]
-    recent = digits[:100]
-    freq = [recent.count(d) for d in range(10)]
-    transition = [0] * 10
-    last = digits[0]
-    for a, b in zip(digits[1:501], digits[:500]):
-        if a == last:
-            transition[b] += 1
-    # Blend full recent digit frequency with conditional transition evidence.
-    scores = []
-    for d in range(10):
-        score = 0.65 * (freq[d] / max(1, len(recent))) + 0.35 * (transition[d] / max(1, sum(transition)))
-        scores.append(score)
-    # Deterministic tie-break by recency; never claim certainty.
-    ranked = sorted(range(10), key=lambda d: (scores[d], -recent.index(d) if d in recent else -999), reverse=True)
-    digit = ranked[0]
-    confidence = min(0.35, max(0.05, scores[digit]))
-    features = {"history_count":len(rows), "recent_100_frequency":freq,
-                "last_digit":last, "transition_counts":transition,
-                "model":"frequency+last-digit-transition"}
-    return {"target_issue":target_issue,"digit":digit,"side":"BIG" if digit>=5 else "SMALL",
-            "method":"history-frequency-transition-v1","confidence":round(confidence,4),
-            "sample_size":len(rows),"features":features,
-            "warning":"Statistical estimate only; lottery outcomes are random and no win is guaranteed."}
+    # One independent random digit (0-9) per requested period.
+    digit = secrets.randbelow(10)
+    return {"target_issue":target_issue,"digit":digit,
+            "side":"BIG" if digit>=5 else "SMALL",
+            "method":"uniform-random-v1","confidence":0.1,
+            "sample_size":0,"features":{"model":"uniform-random","digit_range":"0-9"},
+            "warning":"Random selection only; lottery outcomes are random and no win is guaranteed."}
 
 @asynccontextmanager
 async def lifespan(app):
@@ -182,8 +160,18 @@ def history(limit:int=Query(100,ge=1,le=5000), offset:int=Query(0,ge=0)):
 @app.get("/predict")
 def predict(issue:Optional[str]=None, x_api_key:Optional[str]=Header(default=None)):
     auth(x_api_key)
-    result=build_prediction(issue)
     with db() as conn, conn.cursor() as cur:
+        # Serialize requests for the same issue and reuse its first prediction.
+        if issue:
+            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (issue,))
+            cur.execute("SELECT id,digit,side,method,confidence,sample_size,features FROM wingo_predictions WHERE target_issue=%s ORDER BY id ASC LIMIT 1", (issue,))
+            existing=cur.fetchone()
+            if existing:
+                return {"target_issue":issue,"digit":existing[1],"side":existing[2],
+                        "method":existing[3],"confidence":existing[4],
+                        "sample_size":existing[5],"features":existing[6],
+                        "prediction_id":existing[0],"reused":True}
+        result=build_prediction(issue)
         cur.execute("INSERT INTO wingo_predictions(target_issue,digit,side,method,confidence,sample_size,features) VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING id",
           (issue,result["digit"],result["side"],result["method"],result["confidence"],result["sample_size"],Json(result["features"])))
         result["prediction_id"]=cur.fetchone()[0]
