@@ -103,11 +103,12 @@ def load_digits(limit=5000):
 
 def build_prediction(target_issue=None):
     # One independent random digit (0-9) per requested period.
-    digit = secrets.randbelow(10)
+    side = secrets.choice(["BIG", "SMALL"])
+    digit = secrets.randbelow(5) + (5 if side == "BIG" else 0)
     return {"target_issue":target_issue,"digit":digit,
-            "side":"BIG" if digit>=5 else "SMALL",
+            "side":side,
             "method":"uniform-random-v1","confidence":0.1,
-            "sample_size":0,"features":{"model":"uniform-random","digit_range":"0-9"},
+            "sample_size":0,"features":{"model":"uniform-random","selection":"random side first, then matching digit range"},
             "warning":"Random selection only; lottery outcomes are random and no win is guaranteed."}
 
 @asynccontextmanager
