@@ -79,8 +79,8 @@ def sync_history():
                   WHERE wingo_results.digit IS DISTINCT FROM EXCLUDED.digit
                 """, batch)
                 total += cur.rowcount
-        if len(rows) < PAGE_SIZE:
-            break
+        # Do not stop on a short page: upstream may cap page size below PAGE_SIZE.
+        # Continue until an actually empty page is returned.
     return total
 
 def sync_loop():
