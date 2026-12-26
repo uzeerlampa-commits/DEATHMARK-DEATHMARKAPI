@@ -153,71 +153,80 @@ def predict(issue:Optional[str]=None, x_api_key:Optional[str]=Header(default=Non
     raise HTTPException(410, "Predictive betting endpoint is disabled. Use /analytics for historical statistics.")
 
 @app.get("/analytics")
-def analytics(limit:int=Query(500,ge=10,le=5000), x_api_key:Optional[str]=Header(default=None)):
+def analytics(x_api_key:Optional[str]=Header(default=None)):
     auth(x_api_key)
-    rows = load_digits(limit)
-    if len(rows) < 10:
-        raise HTTPException(503, f"Need at least 10 historical results; currently {len(rows)}")
-    # Newest-first values; reverse for chronological trend calculations.
-    values = [int(r[1]) for r in rows]
+    try:
+        response = requests.get(
+            HISTORY_URL,
+            params={"pageNo":1,"pageSize":10},
+            headers={"User-Agent":"Mozilla/5.0","Accept":"application/json, text/plain, */*",
+                     "Referer":"https://draw.ar-lottery01.com/"},
+            timeout=15
+        )
+        response.raise_for_status()
+        payload = response.json()
+        source_rows = parse_rows(payload if isinstance(payload, dict) else {})
+    except Exception as e:
+        log.exception("Live Wingo latest-10 fetch failed")
+        raise HTTPException(502, f"Could not fetch latest Wingo results: {str(e)}")
+
+    parsed = []
+    for row in source_rows[:10]:
+        issue = parse_issue(row)
+        digit = parse_digit(row)
+        if issue and digit is not None:
+            parsed.append({
+                "issue":issue,
+                "digit":digit,
+                "side":"BIG" if digit >= 5 else "SMALL",
+                "parity":"EVEN" if digit % 2 == 0 else "ODD",
+                "color":row.get("color"),
+                "premium":row.get("premium")
+            })
+    if len(parsed) < 10:
+        raise HTTPException(502, f"Wingo API returned only {len(parsed)} valid results; expected 10")
+
+    values = [r["digit"] for r in parsed]  # newest first
     chronological = list(reversed(values))
     n = len(values)
     mean = statistics.fmean(values)
     stdev = statistics.pstdev(values)
-    even = sum(1 for v in values if v % 2 == 0)
+    even = sum(v % 2 == 0 for v in values)
     odd = n - even
-    big = sum(1 for v in values if v >= 5)
+    big = sum(v >= 5 for v in values)
     small = n - big
-
-    # Least-squares slope over the chronological sequence.
     x_mean = (n - 1) / 2
     y_mean = statistics.fmean(chronological)
     denom = sum((i - x_mean) ** 2 for i in range(n))
-    slope = (sum((i - x_mean) * (v - y_mean) for i, v in enumerate(chronological)) / denom) if denom else 0.0
-    recent = values[:min(20, n)]
-    weights = list(range(len(recent), 0, -1))
-    weighted_digit_mean = sum(v*w for v,w in zip(recent, weights)) / sum(weights)
+    slope = sum((i - x_mean) * (v - y_mean) for i,v in enumerate(chronological)) / denom if denom else 0.0
+    weights = list(range(n, 0, -1))
+    weighted_mean = sum(v*w for v,w in zip(values,weights)) / sum(weights)
     deltas = [chronological[i] - chronological[i-1] for i in range(1,n)]
-    momentum = (sum(deltas[-9:]) / len(deltas[-9:])) if deltas else 0.0
-    fib_gaps = [abs(values[i] - values[i+1]) for i in range(min(3,n-1))]
-    latest_streak_side = "BIG" if values[0] >= 5 else "SMALL"
+    latest_side = "BIG" if values[0] >= 5 else "SMALL"
     streak = 0
     for v in values:
-        if ("BIG" if v >= 5 else "SMALL") != latest_streak_side:
+        if ("BIG" if v >= 5 else "SMALL") != latest_side:
             break
         streak += 1
 
     return {
-        "sample_size": n,
-        "latest_issue": rows[0][0],
-        "latest_digit": values[0],
-        "historical_distribution": {
-            "mean": round(mean, 4),
-            "population_std_dev": round(stdev, 4),
-            "digit_frequency": {str(d): values.count(d) for d in range(10)},
-            "big_count": big, "small_count": small,
-            "big_share": round(big/n, 4), "small_share": round(small/n, 4)
+        "source":HISTORY_URL,
+        "source_page":1,
+        "sample_size":n,
+        "results":parsed,
+        "analysis":{
+            "digit_frequency":{str(d):values.count(d) for d in range(10)},
+            "big_small":{"BIG":big,"SMALL":small},
+            "even_odd":{"EVEN":even,"ODD":odd},
+            "mean":round(mean,4),
+            "population_std_dev":round(stdev,4),
+            "slope_estimator":round(slope,6),
+            "weighted_recent_digit_mean":round(weighted_mean,4),
+            "trend_momentum_mean_digit_change":round(statistics.fmean(deltas),4) if deltas else 0,
+            "latest_side_streak":{"side":latest_side,"length":streak},
+            "recent_absolute_gaps":[abs(values[i]-values[i+1]) for i in range(n-1)]
         },
-        "gaussian_distribution": {
-            "mean": round(mean, 4),
-            "population_std_dev": round(stdev, 4),
-            "note": "Describes the observed sample; does not establish a future outcome probability."
-        },
-        "parity_dominance": {"even_count": even, "odd_count": odd},
-        "slope_estimator": {"chronological_linear_slope": round(slope, 6)},
-        "hybrid_summary": {
-            "latest_side_streak": latest_streak_side,
-            "streak_length": streak,
-            "sample_big_small_balance": big-small
-        },
-        "trend_weight": {"weighted_recent_digit_mean": round(weighted_digit_mean, 4)},
-        "trend_momentum": {"mean_recent_digit_change": round(momentum, 4)},
-        "flow_forecast_features": {
-            "recent_absolute_gaps": fib_gaps,
-            "reference_ratios": [0.382, 0.618, 1.0],
-            "note": "Descriptive gap measurements only; no forecast is generated."
-        },
-        "notice": "Historical analytics only. No next-round prediction, betting signal, or win probability is produced."
+        "notice":"Descriptive analysis of the latest 10 API results only; it does not predict the next result or provide a betting signal."
     }
 
 @app.post("/result/{issue}")
