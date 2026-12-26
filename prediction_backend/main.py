@@ -1,4 +1,4 @@
-import json, os, threading, time, logging, secrets
+import json, os, threading, time, logging, math, statistics
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from typing import Optional
@@ -101,16 +101,6 @@ def load_digits(limit=5000):
         cur.execute("SELECT issue,digit,side FROM wingo_results ORDER BY issue DESC LIMIT %s", (limit,))
         return cur.fetchall()
 
-def build_prediction(target_issue=None):
-    # One independent random digit (0-9) per requested period.
-    side = secrets.choice(["BIG", "SMALL"])
-    digit = secrets.randbelow(5) + (5 if side == "BIG" else 0)
-    return {"target_issue":target_issue,"digit":digit,
-            "side":side,
-            "method":"uniform-random-v1","confidence":0.1,
-            "sample_size":0,"features":{"model":"uniform-random","selection":"random side first, then matching digit range"},
-            "warning":"Random selection only; lottery outcomes are random and no win is guaranteed."}
-
 @asynccontextmanager
 async def lifespan(app):
     init_db()
@@ -120,12 +110,12 @@ async def lifespan(app):
     stop_event.set()
     worker.join(timeout=2)
 
-app=FastAPI(title="Wingo History & Prediction Backend", version="1.0.0", lifespan=lifespan)
+app=FastAPI(title="Wingo Historical Analytics Backend", version="1.0.0", lifespan=lifespan)
 
 @app.get("/")
 def root():
-    return {"service":"Wingo History & Prediction Backend","status":"ok","docs":"/docs",
-            "endpoints":["/health","/sync","/stats","/history","/predict","/predictions"]}
+    return {"service":"Wingo Historical Analytics Backend","status":"ok","docs":"/docs",
+            "endpoints":["/health","/sync","/stats","/history","/analytics"]}
 
 @app.get("/health")
 def health():
@@ -160,29 +150,75 @@ def history(limit:int=Query(100,ge=1,le=5000), offset:int=Query(0,ge=0)):
 
 @app.get("/predict")
 def predict(issue:Optional[str]=None, x_api_key:Optional[str]=Header(default=None)):
-    auth(x_api_key)
-    with db() as conn, conn.cursor() as cur:
-        # Serialize requests for the same issue and reuse its first prediction.
-        if issue:
-            cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (issue,))
-            cur.execute("SELECT id,digit,side,method,confidence,sample_size,features FROM wingo_predictions WHERE target_issue=%s ORDER BY id ASC LIMIT 1", (issue,))
-            existing=cur.fetchone()
-            if existing:
-                return {"target_issue":issue,"digit":existing[1],"side":existing[2],
-                        "method":existing[3],"confidence":existing[4],
-                        "sample_size":existing[5],"features":existing[6],
-                        "prediction_id":existing[0],"reused":True}
-        result=build_prediction(issue)
-        cur.execute("INSERT INTO wingo_predictions(target_issue,digit,side,method,confidence,sample_size,features) VALUES(%s,%s,%s,%s,%s,%s,%s) RETURNING id",
-          (issue,result["digit"],result["side"],result["method"],result["confidence"],result["sample_size"],Json(result["features"])))
-        result["prediction_id"]=cur.fetchone()[0]
-    return result
+    raise HTTPException(410, "Predictive betting endpoint is disabled. Use /analytics for historical statistics.")
 
-@app.get("/predictions")
-def predictions(limit:int=Query(100,ge=1,le=1000)):
-    with db() as conn, conn.cursor(cursor_factory=RealDictCursor) as cur:
-        cur.execute("SELECT id,target_issue,digit,side,method,confidence,sample_size,created_at,actual_digit,outcome FROM wingo_predictions ORDER BY id DESC LIMIT %s",(limit,))
-        return {"count":cur.rowcount,"predictions":cur.fetchall()}
+@app.get("/analytics")
+def analytics(limit:int=Query(500,ge=10,le=5000), x_api_key:Optional[str]=Header(default=None)):
+    auth(x_api_key)
+    rows = load_digits(limit)
+    if len(rows) < 10:
+        raise HTTPException(503, f"Need at least 10 historical results; currently {len(rows)}")
+    # Newest-first values; reverse for chronological trend calculations.
+    values = [int(r[1]) for r in rows]
+    chronological = list(reversed(values))
+    n = len(values)
+    mean = statistics.fmean(values)
+    stdev = statistics.pstdev(values)
+    even = sum(1 for v in values if v % 2 == 0)
+    odd = n - even
+    big = sum(1 for v in values if v >= 5)
+    small = n - big
+
+    # Least-squares slope over the chronological sequence.
+    x_mean = (n - 1) / 2
+    y_mean = statistics.fmean(chronological)
+    denom = sum((i - x_mean) ** 2 for i in range(n))
+    slope = (sum((i - x_mean) * (v - y_mean) for i, v in enumerate(chronological)) / denom) if denom else 0.0
+    recent = values[:min(20, n)]
+    weights = list(range(len(recent), 0, -1))
+    weighted_digit_mean = sum(v*w for v,w in zip(recent, weights)) / sum(weights)
+    deltas = [chronological[i] - chronological[i-1] for i in range(1,n)]
+    momentum = (sum(deltas[-9:]) / len(deltas[-9:])) if deltas else 0.0
+    fib_gaps = [abs(values[i] - values[i+1]) for i in range(min(3,n-1))]
+    latest_streak_side = "BIG" if values[0] >= 5 else "SMALL"
+    streak = 0
+    for v in values:
+        if ("BIG" if v >= 5 else "SMALL") != latest_streak_side:
+            break
+        streak += 1
+
+    return {
+        "sample_size": n,
+        "latest_issue": rows[0][0],
+        "latest_digit": values[0],
+        "historical_distribution": {
+            "mean": round(mean, 4),
+            "population_std_dev": round(stdev, 4),
+            "digit_frequency": {str(d): values.count(d) for d in range(10)},
+            "big_count": big, "small_count": small,
+            "big_share": round(big/n, 4), "small_share": round(small/n, 4)
+        },
+        "gaussian_distribution": {
+            "mean": round(mean, 4),
+            "population_std_dev": round(stdev, 4),
+            "note": "Describes the observed sample; does not establish a future outcome probability."
+        },
+        "parity_dominance": {"even_count": even, "odd_count": odd},
+        "slope_estimator": {"chronological_linear_slope": round(slope, 6)},
+        "hybrid_summary": {
+            "latest_side_streak": latest_streak_side,
+            "streak_length": streak,
+            "sample_big_small_balance": big-small
+        },
+        "trend_weight": {"weighted_recent_digit_mean": round(weighted_digit_mean, 4)},
+        "trend_momentum": {"mean_recent_digit_change": round(momentum, 4)},
+        "flow_forecast_features": {
+            "recent_absolute_gaps": fib_gaps,
+            "reference_ratios": [0.382, 0.618, 1.0],
+            "note": "Descriptive gap measurements only; no forecast is generated."
+        },
+        "notice": "Historical analytics only. No next-round prediction, betting signal, or win probability is produced."
+    }
 
 @app.post("/result/{issue}")
 def settle(issue:str, digit:int=Query(...,ge=0,le=9), x_api_key:Optional[str]=Header(default=None)):
